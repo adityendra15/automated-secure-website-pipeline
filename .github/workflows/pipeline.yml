@@ -1,0 +1,231 @@
+name: Automated Secure Website Pipeline
+
+on:
+  push:
+
+permissions:
+  contents: read
+  packages: write
+
+env:
+  LOCAL_IMAGE: secure-website:${{ github.sha }}
+
+jobs:
+  build-scan-push-deploy:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v6
+
+      - name: Prepare registry image name
+        shell: bash
+        run: echo "IMAGE_NAME=ghcr.io/${GITHUB_REPOSITORY,,}" >> "$GITHUB_ENV"
+
+      - name: Build Docker image
+        shell: bash
+        run: |
+          docker build \
+            --build-arg APP_VERSION="${GITHUB_SHA::7}" \
+            --tag "$LOCAL_IMAGE" \
+            .
+
+      - name: Test application container
+        shell: bash
+        run: |
+          set -euo pipefail
+          docker run --detach --name website-test --publish 8080:8080 "$LOCAL_IMAGE"
+          trap 'docker rm --force website-test >/dev/null 2>&1 || true' EXIT
+
+          for attempt in {1..20}; do
+            if curl --fail --silent http://127.0.0.1:8080/health >/dev/null; then
+              break
+            fi
+            sleep 1
+          done
+
+          curl --fail --silent http://127.0.0.1:8080/
+          curl --fail --silent http://127.0.0.1:8080/health
+          curl --fail --silent http://127.0.0.1:8080/ready
+          curl --fail --silent http://127.0.0.1:8080/version
+
+      - name: Install Trivy
+        uses: aquasecurity/setup-trivy@81e514348e19b6112ce2a7e3ecbafe19c1e1f567
+        with:
+          version: v0.71.0
+          cache: true
+
+      - name: Scan image and generate SBOM before registry push
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p reports
+
+          trivy image \
+            --scanners vuln \
+            --format json \
+            --output reports/vulnerability-report.json \
+            "$LOCAL_IMAGE"
+
+          trivy image \
+            --format cyclonedx \
+            --output reports/sbom.cdx.json \
+            "$LOCAL_IMAGE"
+
+          trivy image \
+            --scanners vuln \
+            --severity CRITICAL \
+            --ignore-unfixed \
+            --exit-code 1 \
+            "$LOCAL_IMAGE"
+
+      - name: Upload vulnerability report and SBOM
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: security-reports-${{ github.sha }}
+          path: reports
+          if-no-files-found: warn
+
+      - name: Push approved image to GitHub Container Registry
+        shell: bash
+        env:
+          GHCR_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          echo "$GHCR_TOKEN" | docker login ghcr.io --username "$GITHUB_ACTOR" --password-stdin
+          docker tag "$LOCAL_IMAGE" "$IMAGE_NAME:$GITHUB_SHA"
+          docker push "$IMAGE_NAME:$GITHUB_SHA"
+
+      - name: Install kind
+        shell: bash
+        run: |
+          go install sigs.k8s.io/kind@v0.31.0
+          echo "$(go env GOPATH)/bin" >> "$GITHUB_PATH"
+
+      - name: Create temporary Kubernetes cluster
+        shell: bash
+        run: kind create cluster --name secure-pipeline --wait 120s
+
+      - name: Deploy image to Kubernetes
+        shell: bash
+        run: |
+          set -euo pipefail
+          kind load docker-image "$LOCAL_IMAGE" --name secure-pipeline
+          sed "s|IMAGE_PLACEHOLDER|$LOCAL_IMAGE|g" k8s/deployment.yaml | kubectl apply --filename -
+          kubectl rollout status deployment/secure-website --timeout=120s
+          kubectl wait --for=condition=Ready pod --selector app=secure-website --timeout=120s
+
+      - name: Verify endpoints, zero-downtime rollout, and self-healing
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          # First verify that the deployed Service and all application endpoints respond.
+          kubectl port-forward service/secure-website 8081:80 > port-forward.log 2>&1 &
+          PORT_FORWARD_PID=$!
+
+          for attempt in {1..30}; do
+            if curl --fail --silent http://127.0.0.1:8081/ready >/dev/null; then
+              break
+            fi
+            sleep 1
+          done
+
+          curl --fail --silent http://127.0.0.1:8081/
+          curl --fail --silent http://127.0.0.1:8081/health
+          curl --fail --silent http://127.0.0.1:8081/ready
+          curl --fail --silent http://127.0.0.1:8081/version
+          kill "$PORT_FORWARD_PID" >/dev/null 2>&1 || true
+
+          # Run traffic from a separate Pod through the Kubernetes Service.
+          # This tests Service availability instead of following one chosen Pod.
+          kubectl delete pod rollout-traffic-test --ignore-not-found
+          kubectl run rollout-traffic-test \
+            --image="$LOCAL_IMAGE" \
+            --restart=Never \
+            --command -- \
+            python -c '
+          import sys
+          import time
+          import urllib.request
+
+          failures = []
+          for request_number in range(1, 101):
+              try:
+                  with urllib.request.urlopen(
+                      "http://secure-website/health", timeout=2
+                  ) as response:
+                      if response.status != 200:
+                          failures.append(
+                              f"request {request_number}: HTTP {response.status}"
+                          )
+              except Exception as error:
+                  failures.append(f"request {request_number}: {error}")
+              time.sleep(0.3)
+
+          if failures:
+              print("Traffic failures detected during rollout:")
+              print("\n".join(failures))
+              sys.exit(1)
+
+          print("All 100 Service requests succeeded during rollout.")
+          '
+
+          # Start a real rolling replacement while the traffic Pod is making requests.
+          sleep 2
+          kubectl rollout restart deployment/secure-website
+          kubectl rollout status deployment/secure-website --timeout=120s
+
+          TRAFFIC_PHASE=""
+          for attempt in {1..90}; do
+            TRAFFIC_PHASE=$(kubectl get pod rollout-traffic-test --output jsonpath='{.status.phase}')
+            if [[ "$TRAFFIC_PHASE" == "Succeeded" || "$TRAFFIC_PHASE" == "Failed" ]]; then
+              break
+            fi
+            sleep 2
+          done
+
+          kubectl logs rollout-traffic-test
+          if [[ "$TRAFFIC_PHASE" != "Succeeded" ]]; then
+            echo "Zero-downtime traffic test did not succeed. Final phase: $TRAFFIC_PHASE"
+            exit 1
+          fi
+
+          # Delete one application Pod and prove that the Deployment replaces it.
+          mapfile -t BEFORE_PODS < <(
+            kubectl get pods \
+              --selector app=secure-website \
+              --output jsonpath='{range .items[*]}{.metadata.name}{"\n"}{end}' \
+              | sort
+          )
+
+          POD_TO_DELETE="${BEFORE_PODS[0]}"
+          kubectl delete pod "$POD_TO_DELETE"
+          kubectl rollout status deployment/secure-website --timeout=120s
+          kubectl wait --for=condition=Ready pod --selector app=secure-website --timeout=120s
+
+          mapfile -t AFTER_PODS < <(
+            kubectl get pods \
+              --selector app=secure-website \
+              --output jsonpath='{range .items[*]}{.metadata.name}{"\n"}{end}' \
+              | sort
+          )
+
+          if [[ " ${AFTER_PODS[*]} " == *" $POD_TO_DELETE "* ]]; then
+            echo "Deleted Pod still exists; self-healing replacement was not proven."
+            exit 1
+          fi
+
+          READY_REPLICAS=$(kubectl get deployment secure-website --output jsonpath='{.status.readyReplicas}')
+          if [[ "$READY_REPLICAS" != "2" ]]; then
+            kubectl get all
+            exit 1
+          fi
+
+          echo "All automated deployment checks passed."
+
+      - name: Delete temporary Kubernetes cluster
+        if: always()
+        shell: bash
+        run: kind delete cluster --name secure-pipeline || true
