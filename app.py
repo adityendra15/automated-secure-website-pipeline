@@ -37,3 +37,4 @@ if __name__ == "__main__":
     server = ThreadingHTTPServer((HOST, PORT), WebsiteHandler)
     print(f"Website running on http://{HOST}:{PORT}", flush=True)
     server.serve_forever()
+# Second automated pipeline test
